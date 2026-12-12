@@ -42,10 +42,12 @@
 
       <dl class="dl-horizontal">
         <dt>Date</dt>
-        <dd><%= @gig.GigDate.to_date.to_formatted_s(:long) %> 
-        
-          <% if @gig.Circa %> 
+        <dd><%= @gig.GigDate.to_date.to_formatted_s(:long) %>
+
+          <% if @gig.Circa %>
             <i>(uncertain)</i>
+          <% else %>
+            (<%= @gig.GigDate.strftime("%A") %>)
           <% end %>
         
         </dd>
