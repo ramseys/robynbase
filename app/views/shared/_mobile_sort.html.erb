@@ -17,7 +17,7 @@
       <% columns.each do |key, label, _width| %>
         <li>
           <%= link_to label,
-                url_for(request.query_parameters.merge(sort: key, direction: current_direction, only_path: true)),
+                sort_url(key, current_direction),
                 class: "dropdown-item#{' active' if key == current_sort}",
                 data: { turbo_frame: frame_name, turbo_prefetch: false } %>
         </li>
@@ -27,7 +27,7 @@
 
   <div class="btn-group btn-group-sm" role="group" aria-label="Sort direction">
     <% [['asc', 'Asc'], ['desc', 'Desc']].each do |dir, dir_label| %>
-      <% dir_url = url_for(request.query_parameters.merge(sort: (current_sort || default_key), direction: dir, only_path: true)) %>
+      <% dir_url = sort_url(current_sort || default_key, dir) %>
       <%= link_to dir_label, dir_url,
             class: "btn btn-outline-secondary#{' active' if current_direction == dir}",
             data: { turbo_frame: frame_name, turbo_prefetch: false } %>

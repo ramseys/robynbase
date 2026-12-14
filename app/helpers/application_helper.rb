@@ -70,8 +70,6 @@ module ApplicationHelper
     def sortable_column_header(column, title, current_sort = nil, current_direction = nil, turbo_frame = "table_frame")
         direction = (current_sort == column && current_direction == 'asc') ? 'desc' : 'asc'
 
-        sort_params = request.query_parameters.merge(sort: column, direction: direction)
-
         css_class = "sortable-header"
         css_class += " sorted-#{current_direction}" if current_sort == column
 
@@ -81,17 +79,27 @@ module ApplicationHelper
             'bi-caret-up-down'
         end
 
-        # Build URL that preserves current path and parameters
-        sort_url = url_for(sort_params.merge(only_path: true))
-
         # Disable Turbo prefetch on sort links to prevent unwanted cookie saves on hover
         # Sort links reload the same page with different data, so prefetching provides no benefit
         # and causes the controller to run (and potentially save sort cookies) on mere hover
-        link_to(sort_url,
+        link_to(sort_url(column, direction),
                class: css_class,
                data: { turbo_frame: turbo_frame, turbo_prefetch: false }) do
             "#{title} <i class='#{icon}' aria-hidden='true'></i>".html_safe
         end
     end
-    
+
+    # URL that re-sorts the current listing: the current path and query string, with the
+    # sort column and direction replaced. Shared by the column headers and the mobile sort
+    # bar (shared/_mobile_sort).
+    #
+    # Built by hand rather than with url_for: url_for reads some keys of a hash as routing
+    # options rather than query params (script_name, controller, action, anchor, ...), so
+    # feeding it the request's query string let a crafted URL rewrite every sort link -
+    # e.g. ?script_name=javascript:... turned each one into a javascript: link.
+    def sort_url(column, direction)
+        query = request.query_parameters.merge("sort" => column, "direction" => direction)
+        "#{request.path}?#{query.to_query}"
+    end
+
 end
