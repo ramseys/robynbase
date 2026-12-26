@@ -1,0 +1,664 @@
+#!/usr/bin/env ruby
+
+# Creates and deletes a temporary staging server, restored from production's
+# latest Linode backup. See "Use the staging server" in doc/HOWTO.md.
+
+require "fileutils"
+require "json"
+require "open3"
+require "socket"
+require "time"
+require "tmpdir"
+
+class Staging
+  class Stop < StandardError; end
+
+  USAGE = <<~TEXT
+    Usage:
+      bin/staging up [--test-cert]   create staging from production's latest backup
+      bin/staging status             show its address, running time and cost, and any other servers
+      bin/staging down               delete it
+
+    --test-cert gets an untrusted certificate. Use it when testing this script, because
+    Let's Encrypt only allows 5 real ones a week.
+  TEXT
+
+  NAME = "robynbase-staging" # the server's label and tag, and the firewall's label
+  DOMAIN = "staging.askingtree.com"
+  PRODUCTION_IP = "66.228.36.37"
+  SSH_USER = "ramseys"
+
+  SERVER_TYPE = "g6-standard-1"
+  HOURLY_COST = 0.018
+  MONTHLY_COST = 12
+
+  NAME_SERVERS = (1..5).map { |number| "ns#{number}.linode.com" }
+  SCRIPT_DIR = File.expand_path("../script/staging", __dir__)
+
+  CLOUD_MANAGER = "https://cloud.linode.com/linodes"
+
+  # these two aren't in the repo, because it's public
+  PRIVATE_DIR = File.expand_path("~/.config/robynbase-staging")
+  PRIVATE_FILES = %w[htpasswd files-to-delete].map { |name| File.join(PRIVATE_DIR, name) }
+
+  LOCK_FILE = File.join(PRIVATE_DIR, "lock")
+
+  UPLOADS = %w[prepare.sh staging.conf staging-ssl.conf].map { |name| File.join(SCRIPT_DIR, name) } + PRIVATE_FILES
+
+  TOKEN_REJECTED = <<~TEXT.strip
+    Linode rejected the API token, which has probably expired. Create a new one, then run: linode-cli configure --token
+    If staging is running, it still costs money. You can delete it without a token in Cloud Manager: #{CLOUD_MANAGER}
+  TEXT
+
+  MINUTE = 60
+  HOUR = 60 * MINUTE
+
+  def run(arguments)
+    command, *options = arguments
+    case [command, options]
+    in ["up", []] then with_lock { up(test_cert: false) }
+    in ["up", ["--test-cert"]] then with_lock { up(test_cert: true) }
+    in ["status", []] then status
+    in ["down", []] then with_lock { down }
+    else abort USAGE
+    end
+  rescue Stop => error
+    abort "\nSTOPPED: #{error.message}"
+  rescue Interrupt
+    abort "\nSTOPPED: interrupted"
+  end
+
+  private
+
+  # ---- commands ----
+
+  def up(test_cert:)
+    finished = false
+    creating = false
+    # without one, it would create the server and then fail when sudo asks for a password
+    stop "Run this in a terminal, because it asks questions along the way" unless $stdin.tty?
+    keep_mac_awake
+
+    step "Checking that everything is ready"
+    check_local_setup
+    check_no_staging
+    production = production_server
+    backup = latest_backup(production)
+    check_name_servers
+    stop "There's no DNS zone for #{DOMAIN} in Linode" unless dns_zone
+    check_ssh_to_production
+    puts "Using the backup \"#{backup["label"] || backup["type"]}\" from #{local_time(backup["created"])}"
+
+    puts "\nThis creates a server that costs $#{HOURLY_COST} an hour, up to $#{MONTHLY_COST} a month, until you run bin/staging down."
+    stop "Nothing was created." unless confirmed?
+    # again, because that question can wait for any length of time
+    check_no_staging
+
+    step "Closing the firewall to web traffic"
+    set_firewall([])
+
+    step "Creating the server"
+    creating = true
+    server = create_server(production, backup)
+    ip = server["ipv4"].first
+    puts "Created #{NAME} at #{ip}. It costs $#{HOURLY_COST} an hour until you run bin/staging down."
+    warn_about_backups(server)
+    wait_for_restore(server)
+    check_firewall_attached(server)
+    boot(server)
+
+    with_ssh(ip) do |ssh|
+      step "Turning the copy into staging (asks for your password on the server)"
+      upload_dir = upload_files(ssh)
+      run_prepare(ssh, upload_dir, "configure", ip)
+
+      step "Adding the DNS record"
+      add_dns_record(ip)
+
+      step "Opening port 80"
+      set_firewall([80])
+      check_challenge_path(ip)
+
+      step "Getting a certificate and starting the site (asks for your password again)"
+      run_prepare(ssh, upload_dir, "certificate", ip, *("--test-cert" if test_cert))
+      system(*ssh, "rm -rf #{upload_dir}")
+
+      step "Opening port 443"
+      set_firewall([80, 443])
+    end
+
+    step "Checking the site"
+    check_site(ip, test_cert:)
+    finished = true
+
+    puts "\nStaging is ready: https://#{DOMAIN}/"
+    puts "It costs $#{HOURLY_COST} an hour, up to $#{MONTHLY_COST} a month. Delete it with bin/staging down."
+  ensure
+    clean_up_failed_up(creating) unless finished
+  end
+
+  def status
+    server = staging_server
+    if server
+      describe(server)
+      puts "Site:    https://#{DOMAIN}/"
+      puts "SSH:     ssh -o HostKeyAlias=#{PRODUCTION_IP} #{SSH_USER}@#{server["ipv4"].first}"
+    else
+      puts "There's no staging server."
+    end
+    describe_other_servers
+  end
+
+  def down
+    deleting = false
+    server = staging_server
+    if server
+      describe(server)
+      puts "\nThis deletes the server and everything on it."
+      stop "Nothing was deleted." unless confirmed?
+      deleting = true
+    else
+      puts "There's no staging server. Checking for leftovers."
+    end
+
+    # DNS goes first, so the name never points to someone else's server
+    step "Deleting the DNS record"
+    dns_deleted = try_to_delete_dns_records
+    if server
+      wait_for_dns_to_clear if dns_deleted
+      delete_server(server)
+      deleting = false
+    end
+
+    step "Closing the firewall to web traffic"
+    set_firewall([])
+    unless dns_deleted
+      stop "There's no staging server now, but #{DOMAIN} may still point to its old address. Run bin/staging down again to delete the DNS record."
+    end
+    puts "\nDone. Staging is gone, and it's no longer costing anything."
+  ensure
+    if deleting
+      puts "\nThe server may still exist, and it costs money until it's deleted. Run bin/staging down again, or delete it in Cloud Manager: #{CLOUD_MANAGER}"
+    end
+  end
+
+  # ---- safeguards against extra servers and charges ----
+
+  # Allows only one up or down at a time. The lock goes away when the script ends,
+  # however it ends, so a leftover file does no harm.
+  def with_lock
+    FileUtils.mkdir_p(PRIVATE_DIR)
+    File.open(LOCK_FILE, File::RDWR | File::CREAT, 0o600) do |file|
+      unless file.flock(File::LOCK_EX | File::LOCK_NB)
+        stop "Another bin/staging up or down is already running (process #{file.read.strip})"
+      end
+      file.truncate(0)
+      file.write(Process.pid)
+      file.flush
+      yield
+    end
+  end
+
+  def confirmed?
+    print "Type \"staging\" to confirm: "
+    $stdin.gets.to_s.strip == "staging"
+  end
+
+  def check_no_staging
+    stop "Staging already exists. Run bin/staging status, or bin/staging down to delete it." if staging_server
+  end
+
+  # Linode ignores backups_enabled: false if the account turns backups on for every new server
+  def warn_about_backups(server)
+    if server.dig("backups", "enabled")
+      puts "WARNING: Linode turned on backups for this server, which cost extra. Cancel them in Cloud Manager: #{CLOUD_MANAGER}/#{server["id"]}"
+    end
+  end
+
+  def describe_other_servers
+    others = servers.reject { |server| server["label"] == NAME || server["ipv4"].include?(PRODUCTION_IP) }
+    if others.any?
+      puts "\nOther servers on this Linode account, not counting production:"
+      others.each { |server| puts "  #{server["label"]} (#{server["status"]}), #{server["ipv4"].first}, #{server["type"]}" }
+      puts "Each one costs money until it's deleted, even while it's powered off."
+    end
+  end
+
+  # ---- checks before creating anything ----
+
+  def check_local_setup
+    stop "linode-cli isn't installed. Run: brew install linode-cli, then linode-cli configure --token" unless installed?("linode-cli")
+
+    missing = UPLOADS.reject { |path| File.size?(path) }
+    stop "These files are missing or empty: #{missing.join(", ")}" if missing.any?
+
+    _, known = Open3.capture2e("ssh-keygen", "-F", PRODUCTION_IP)
+    stop "This Mac doesn't know production's SSH host key. Connect to it once with ssh first." unless known.success?
+  end
+
+  def check_name_servers
+    found = dig("NS", server: "1.1.1.1") || []
+    if found.empty? || !found.all? { |name| NAME_SERVERS.include?(name.downcase.delete_suffix(".")) }
+      stop "#{DOMAIN} isn't delegated to Linode's name servers yet (found: #{found.empty? ? "nothing" : found.join(", ")})"
+    end
+  end
+
+  # The copy will accept the same key as production, so find out now if it doesn't work
+  def check_ssh_to_production
+    puts "Checking your SSH key by logging in to production (this changes nothing there)"
+    works = system("ssh", *ssh_options, "#{SSH_USER}@#{PRODUCTION_IP}", "true")
+    stop "Your SSH key doesn't work on production, so it wouldn't work on staging" unless works
+  end
+
+  # ---- servers ----
+
+  def staging_server
+    matches = servers.select { |server| server["label"] == NAME || server["tags"].include?(NAME) }
+    stop "More than one server is labeled or tagged #{NAME}. Sort it out in Cloud Manager." if matches.size > 1
+
+    matches.first&.tap do |server|
+      safe = server["label"] == NAME && server["tags"].include?(NAME) && !server["ipv4"].include?(PRODUCTION_IP)
+      stop "The server \"#{server["label"]}\" doesn't look like one this script created, so it won't touch it" unless safe
+    end
+  end
+
+  def production_server
+    production = servers.find { |server| server["ipv4"].include?(PRODUCTION_IP) }
+    stop "Can't find production (#{PRODUCTION_IP}) in this Linode account" unless production
+
+    generation = production["interface_generation"]
+    unless generation == "legacy_config"
+      stop "Production's network interface type is #{generation.inspect}. This script only works with legacy_config."
+    end
+    production
+  end
+
+  def servers
+    linode("linodes", "list")
+  end
+
+  def latest_backup(production)
+    # linode-cli puts the automatic backups and the manual snapshot in one list
+    usable = linode("linodes", "backups-list", production["id"]).select do |backup|
+      backup["status"] == "successful" && backup["available"] != false
+    end
+    latest = usable.max_by { |backup| utc(backup["created"]) }
+    stop "Production has no successful backup" unless latest
+    stop "The latest backup doesn't have exactly one configuration profile" unless latest["configs"].size == 1
+    latest
+  end
+
+  # --no-retry because linode-cli resends a request that times out, and the first one
+  # may have worked
+  def create_server(production, backup)
+    linode("linodes", "create", "--no-retry", body: {
+      label: NAME,
+      tags: [NAME],
+      region: production["region"],
+      type: SERVER_TYPE,
+      backup_id: backup["id"],
+      backups_enabled: false,
+      firewall_id: firewall["id"],
+      interface_generation: "legacy_config",
+      # it's a live copy of production, so it stays off until the firewall is confirmed
+      booted: false
+    }).first
+  end
+
+  def wait_for_restore(server)
+    ready_checks = 0
+    wait_until("the backup to be restored (minutes to hours)", timeout: 6 * HOUR, every: 20) do
+      disks = linode("linodes", "disks-list", server["id"])
+      ready = view(server)["status"] == "offline" && disks.any? && disks.all? { |disk| disk["status"] == "ready" }
+      # twice in a row, in case the server is briefly idle before the restore starts
+      ready_checks = ready ? ready_checks + 1 : 0
+      ready_checks >= 2
+    end
+  end
+
+  def check_firewall_attached(server)
+    attached = linode("linodes", "firewalls-list", server["id"]).any? { |item| item["id"] == firewall["id"] }
+    unless attached
+      linode("linodes", "delete", server["id"])
+      stop "The firewall wasn't attached to the new server, so the server was deleted without being started"
+    end
+  end
+
+  # Network Helper replaces production's address in the copy's network settings with
+  # the copy's own. It's off on production, so the copy starts with it off too.
+  def boot(server)
+    step "Starting the server"
+    configs = linode("linodes", "configs-list", server["id"])
+    stop "The new server doesn't have exactly one configuration profile" unless configs.size == 1
+
+    config = configs.first
+    retry_while_busy do
+      linode("linodes", "config-update", server["id"], config["id"],
+        body: { helpers: config["helpers"].merge("network" => true) })
+    end
+    helpers = linode("linodes", "config-view", server["id"], config["id"]).first["helpers"]
+    stop "Couldn't turn on Network Helper for the new server" unless helpers["network"] == true
+
+    retry_while_busy { linode("linodes", "boot", server["id"], body: { config_id: config["id"] }) }
+    wait_until("the server to start", timeout: 15 * MINUTE, every: 10) { view(server)["status"] == "running" }
+  end
+
+  def delete_server(server)
+    step "Deleting the server"
+    retry_while_busy { linode("linodes", "delete", server["id"]) }
+    wait_until("the server to be deleted", timeout: 10 * MINUTE, every: 5) { staging_server.nil? }
+  end
+
+  def view(server)
+    linode("linodes", "view", server["id"]).first
+  end
+
+  def describe(server)
+    created = utc(server["created"])
+    hours = (Time.now - created) / HOUR
+    puts "Server:  #{server["label"]} (#{server["status"]})"
+    puts "Address: #{server["ipv4"].first}"
+    puts format("Created: %s, %.1f hours ago", local_time(server["created"]), hours)
+    puts format("Cost:    about $%.2f so far", cost_since(created))
+  end
+
+  # Linode rounds up to a full hour, and its price cap starts over each calendar month
+  def cost_since(created)
+    now = Time.now.utc
+    cost = 0
+    from = created
+    while from < now
+      next_month = Time.utc(from.year + from.month / 12, from.month % 12 + 1)
+      to = [next_month, now].min
+      cost += [((to - from) / HOUR).ceil * HOURLY_COST, MONTHLY_COST].min
+      from = to
+    end
+    cost
+  end
+
+  # ---- firewall ----
+
+  def firewall
+    @firewall ||= begin
+      matches = linode("firewalls", "list").select { |item| item["label"] == NAME }
+      stop "Expected one firewall called #{NAME} in Linode, but found #{matches.size}" unless matches.size == 1
+      stop "The firewall #{NAME} is turned off" unless matches.first["status"] == "enabled"
+      matches.first
+    end
+  end
+
+  # Each update replaces all the rules, so it always includes SSH and DHCP
+  def set_firewall(web_ports)
+    check_firewall_only_has_staging
+    rules = [
+      firewall_rule("accept-ssh", "TCP", "22"),
+      firewall_rule("accept-dhcp", "UDP", "67-68", ipv6: false),
+      *web_ports.map { |port| firewall_rule("accept-web-#{port}", "TCP", port.to_s) }
+    ]
+    # set before the update, so that a failure partway through still closes them
+    @web_open ||= web_ports.any?
+    linode("firewalls", "rules-update", firewall["id"],
+      body: { inbound_policy: "DROP", inbound: rules, outbound_policy: "ACCEPT", outbound: [] })
+
+    saved = linode("firewalls", "rules-list", firewall["id"]).first
+    ports = saved["inbound"].map { |rule| rule["ports"] }.sort
+    unless saved["inbound_policy"] == "DROP" && ports == rules.map { |rule| rule[:ports] }.sort
+      stop "The firewall's rules aren't what this script just set"
+    end
+    @web_open = web_ports.any?
+  end
+
+  def firewall_rule(label, protocol, ports, ipv6: true)
+    addresses = { ipv4: ["0.0.0.0/0"] }
+    addresses[:ipv6] = ["::/0"] if ipv6
+    { label:, action: "ACCEPT", protocol:, ports:, addresses: }
+  end
+
+  # Closing web ports would take down any other server that used this firewall
+  def check_firewall_only_has_staging
+    others = linode("firewalls", "devices-list", firewall["id"]).map { |device| device["entity"] }
+      .reject { |entity| entity["label"] == NAME }
+    if others.any?
+      stop "The firewall #{NAME} is also used by #{others.map { |entity| entity["label"] }.join(", ")}. It should only be used by staging."
+    end
+  end
+
+  # ---- DNS ----
+
+  def dns_zone
+    @dns_zone ||= linode("domains", "list").find { |zone| zone["domain"] == DOMAIN }
+  end
+
+  def add_dns_record(ip)
+    delete_dns_records
+    linode("domains", "records-create", dns_zone["id"], body: { type: "A", name: "", target: ip, ttl_sec: 300 })
+    wait_until("Linode's name servers to have the new address", timeout: HOUR, every: 15) do
+      NAME_SERVERS.all? { |name_server| dig("A", server: name_server) == [ip] }
+    end
+  end
+
+  def delete_dns_records
+    if dns_zone
+      linode("domains", "records-list", dns_zone["id"])
+        .select { |record| %w[A AAAA].include?(record["type"]) && record["name"].to_s.empty? }
+        .each { |record| linode("domains", "records-delete", dns_zone["id"], record["id"]) }
+    else
+      puts "There's no DNS zone for #{DOMAIN}, so there's nothing to delete."
+    end
+  end
+
+  # A DNS problem mustn't stop down from deleting the server, which costs money
+  def try_to_delete_dns_records
+    delete_dns_records
+    true
+  rescue Stop => error
+    puts "WARNING: couldn't delete the DNS record: #{error.message}"
+    false
+  end
+
+  # Linode takes several minutes to publish a deleted record. If it takes too long, this
+  # gives up without an error, so that down still deletes the server.
+  def wait_for_dns_to_clear
+    clear_checks = 0
+    wait_until("Linode's name servers to drop the old address (up to 10 minutes)", timeout: 10 * MINUTE, every: 15) do
+      clear = NAME_SERVERS.all? { |name_server| dig("A", server: name_server) == [] }
+      # three times in a row, because their answers go back and forth for a while
+      clear_checks = clear ? clear_checks + 1 : 0
+      clear_checks >= 3
+    end
+  rescue Stop => error
+    puts "\nWARNING: #{error.message}. Deleting the server anyway."
+  end
+
+  # Returns nil if the name server couldn't be reached
+  def dig(type, server:)
+    output, result = Open3.capture2e("dig", "+short", "+time=3", "+tries=2", type, DOMAIN, "@#{server}")
+    output.lines.map(&:strip).reject { |line| line.empty? || line.start_with?(";") } if result.success?
+  end
+
+  # ---- SSH ----
+
+  # The copy has production's SSH host key, so checking for that key confirms that
+  # it's the right machine.
+  def ssh_options
+    %W[
+      -o HostKeyAlias=#{PRODUCTION_IP}
+      -o StrictHostKeyChecking=yes
+      -o PasswordAuthentication=no
+      -o KbdInteractiveAuthentication=no
+      -o ConnectTimeout=10
+      -o ServerAliveInterval=15
+    ]
+  end
+
+  # Opens one connection and reuses it, so a key passphrase is only asked for once
+  def with_ssh(ip)
+    wait_until("the server to accept SSH", timeout: 15 * MINUTE, every: 5) { port_open?(ip, 22) }
+
+    # in /tmp because the path to a socket can't be longer than about 100 characters
+    Dir.mktmpdir("staging", "/tmp") do |dir|
+      @ssh_socket = File.join(dir, "ssh")
+      target = "#{SSH_USER}@#{ip}"
+      connect = ["ssh", *ssh_options, "-o", "ControlMaster=yes", "-o", "ControlPersist=yes",
+        "-o", "ControlPath=#{@ssh_socket}", target, "true"]
+      connected = 6.times.any? { |attempt| sleep 10 if attempt.positive?; system(*connect) }
+      stop "Couldn't connect to #{ip} with your SSH key" unless connected
+
+      begin
+        yield ["ssh", *ssh_options, "-o", "ControlPath=#{@ssh_socket}", target]
+      ensure
+        system("ssh", "-o", "ControlPath=#{@ssh_socket}", "-O", "exit", target, err: File::NULL)
+      end
+    end
+  end
+
+  def upload_files(ssh)
+    upload_dir, created = Open3.capture2(*ssh, "mktemp -d")
+    upload_dir = upload_dir.strip
+    stop "Couldn't create a directory on the server" unless created.success? && upload_dir.match?(%r{\A/tmp/[\w.]+\z})
+
+    uploaded = system("scp", "-q", *ssh_options, "-o", "ControlPath=#{@ssh_socket}", *UPLOADS, "#{ssh.last}:#{upload_dir}/")
+    stop "Couldn't upload the setup files" unless uploaded
+    upload_dir
+  end
+
+  def run_prepare(ssh, upload_dir, *arguments)
+    # -t because sudo asks for a password
+    succeeded = system(*ssh, "-t", "sudo bash #{upload_dir}/prepare.sh #{arguments.join(" ")}")
+    stop "The setup script failed on the server (see above)" unless succeeded
+  end
+
+  def port_open?(host, port)
+    Socket.tcp(host, port, connect_timeout: 5) { true }
+  rescue SystemCallError, IO::TimeoutError
+    false
+  end
+
+  # ---- checks on the finished site ----
+
+  # Let's Encrypt limits failed attempts, so make sure it can reach the site first
+  def check_challenge_path(ip)
+    wait_until("the site to answer on port 80", timeout: 5 * MINUTE, every: 5) do
+      get("http://#{DOMAIN}/.well-known/acme-challenge/ready", ip)[:body].strip == "ready"
+    end
+  end
+
+  def check_site(ip, test_cert:)
+    # new firewall rules can take a moment to apply
+    wait_until("the site to answer on port 443", timeout: 2 * MINUTE, every: 5) { port_open?(ip, 443) }
+
+    https = get("https://#{DOMAIN}/", ip, insecure: test_cert)
+    https_by_ip = get("https://#{ip}/", ip, insecure: true)
+    http = get("http://#{DOMAIN}/", ip)
+    http_by_ip = get("http://#{ip}/", ip)
+    home = "https://#{DOMAIN}/"
+
+    results = {
+      "HTTPS asks for a login" => https[:status] == 401,
+      "HTTPS by IP address asks for a login" => https_by_ip[:status] == 401,
+      "HTTP redirects to HTTPS" => http[:status] == 301 && http[:headers]["location"] == home,
+      "HTTP by IP address redirects to HTTPS" => http_by_ip[:status] == 301 && http_by_ip[:headers]["location"] == home,
+      "Search engines are told to stay away" => https[:headers]["x-robots-tag"] == "noindex, nofollow"
+    }
+    results.each { |name, passed| puts "  #{passed ? "ok    " : "FAILED"}  #{name}" }
+    stop "The site didn't pass every check" unless results.values.all?
+  end
+
+  # Connects straight to the given address, in case this Mac has old DNS results saved
+  def get(url, ip, insecure: false)
+    command = ["curl", "-s", "-i", "--max-time", "30", "--resolve", "#{DOMAIN}:80:#{ip}", "--resolve", "#{DOMAIN}:443:#{ip}"]
+    command << "-k" if insecure
+    output, = Open3.capture2(*command, url)
+    head, body = output.b.split("\r\n\r\n", 2)
+    status_line, *header_lines = head.to_s.split("\r\n")
+    headers = header_lines.to_h { |line| line.split(": ", 2).then { |name, value| [name.downcase, value.to_s] } }
+    { status: status_line.to_s.split[1].to_i, headers:, body: body.to_s }
+  end
+
+  # ---- helpers ----
+
+  # Runs linode-cli and returns the parsed result, which is always a list. The body
+  # is sent as is, and --no-defaults keeps out any defaults saved by its setup.
+  def linode(*arguments, body: nil)
+    command = %w[linode-cli --json --all-columns --all-rows --no-defaults --suppress-warnings] + arguments.map(&:to_s)
+    command += ["--raw-body", JSON.generate(body)] if body
+    output, errors, result = Open3.capture3(*command)
+    stop TOKEN_REJECTED if errors.include?("Request failed: 401")
+    stop "linode-cli #{arguments.join(" ")} failed:\n#{errors.strip}" unless result.success?
+    output.strip.empty? ? [] : JSON.parse(output)
+  end
+
+  # Linode refuses changes while it's still working on the previous one
+  def retry_while_busy
+    attempts = 0
+    begin
+      yield
+    rescue Stop => error
+      attempts += 1
+      raise unless error.message.match?(/busy/i) && attempts < 20
+      sleep 15
+      retry
+    end
+  end
+
+  # Keeps going if a check fails now and then (eg, a dropped connection during a long restore)
+  def wait_until(description, timeout:, every:)
+    print "Waiting for #{description}"
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    failures = 0
+    check = lambda do
+      yield.tap { failures = 0 }
+    rescue Stop
+      failures += 1
+      raise if failures == 5
+      false
+    end
+    until check.call
+      stop "Gave up waiting for #{description}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      print "."
+      sleep every
+    end
+    puts " done"
+  end
+
+  # Never leaves a half-finished site open to the web
+  def clean_up_failed_up(server_may_exist)
+    if @web_open
+      begin
+        set_firewall([])
+        puts "\nClosed the firewall to web traffic again."
+      rescue Stop => error
+        puts "\nWARNING: couldn't close the firewall to web traffic: #{error.message}"
+      end
+    end
+    puts "\nThe new server may still exist, and it costs money until you run bin/staging down." if server_may_exist
+  end
+
+  def keep_mac_awake
+    Process.detach(spawn("caffeinate", "-i", "-w", Process.pid.to_s)) if installed?("caffeinate")
+  end
+
+  def installed?(command)
+    ENV["PATH"].split(File::PATH_SEPARATOR).any? { |dir| File.executable?(File.join(dir, command)) }
+  end
+
+  # Linode's times are in UTC, but don't say so
+  def utc(time)
+    Time.parse("#{time}Z")
+  end
+
+  def local_time(time)
+    utc(time).localtime.strftime("%-d %b %Y, %-I:%M %p")
+  end
+
+  def step(message)
+    puts "\n==> #{message}"
+  end
+
+  def stop(message)
+    raise Stop, message
+  end
+end
+
+$stdout.sync = true
+Staging.new.run(ARGV)

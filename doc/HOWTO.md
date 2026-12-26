@@ -37,9 +37,48 @@ The command below must be run from the `imports` directory.
 RAILS_ENV=development ruby import_venue_locations.rb <CSV FILE> [--csv <CSV DUMP DIRECTORY>] [-p]
 ```
 
+## Use the staging server
+
+There's no permanent staging server. `bin/staging` creates one from production's latest Linode backup and deletes it when you're done. It costs about $0.02 an hour until it's deleted, even while it's powered off.
+
+```
+bin/staging up        # create it (can take from a few minutes to a few hours)
+bin/staging status    # address, running time and cost so far, and any other servers
+bin/staging down      # delete the server and everything on it (can take 10 minutes or so)
+```
+
+`up` shows the price and asks you to confirm before it creates anything. Later, it asks for your password on the server twice. When it finishes, the site is at https://staging.askingtree.com. The browser asks for a staging login first; after that, use the app as usual. Every page has a "STAGING" badge in the corner and `[STAGING]` in its title, which Apache adds. The code and data are as old as the backup, so deploy your branch next:
+
+```
+bundle exec cap staging deploy
+```
+
+Deploys don't run migrations. If the branch has any, run them on the server:
+
+```
+ssh -o HostKeyAlias=66.228.36.37 ramseys@staging.askingtree.com
+cd /var/www/robynbase/current
+RAILS_ENV=production bundle exec rails db:migrate
+```
+
+If `up` fails partway, the server may still exist, and it costs money until you delete it. Run `bin/staging down`, then try again.
+
+If Linode rejects the API token, it has probably expired. Create a new one and run `linode-cli configure --token`. `down` can't delete anything until then, so if you're in a hurry, delete the server in [Cloud Manager](https://cloud.linode.com/linodes).
+
+If your Mac can't find `staging.askingtree.com` yet, get the address from `bin/staging status` and deploy with `STAGING_HOST=<address> bundle exec cap staging deploy`.
+
+### One-time setup
+
+- `brew install linode-cli`, then `linode-cli configure --token`, with a token that can only access Linodes, Firewalls and Domains.
+- In Linode, a firewall called `robynbase-staging`, used by nothing else, and a DNS zone for `staging.askingtree.com`.
+- At the domain registrar, NS records that delegate `staging.askingtree.com` to Linode's name servers.
+- In `~/.config/robynbase-staging/` (never in this repo):
+    - `htpasswd`: the staging logins. Add one with `htpasswd -B <file> <name>`.
+    - `files-to-delete`: files to remove from the copy, one full path per line.
+
 ## Diagnose a Passenger error after a deploy
 
-A Passenger error page right after a deploy usually means the app failed to boot. The server addresses are in `config/deploy/staging.rb` and `config/deploy/production.rb`.
+A Passenger error page right after a deploy usually means the app failed to boot. Production's address is in `config/deploy/production.rb`; for staging, run `bin/staging status`.
 
 ### 1. Reproduce the boot outside Passenger
 
