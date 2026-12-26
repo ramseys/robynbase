@@ -16,7 +16,14 @@
 # used to set extended properties on the server.
 
 #server 'example.com', user: 'deploy', roles: %w{web app}, my_property: :my_value
-server "69.164.221.239", user: 'ramseys', roles: %w{app web db}, primary: true
+
+# bin/staging creates this server from a production backup, so it has production's
+# SSH host key. Set STAGING_HOST to its IP address if DNS hasn't caught up yet.
+server ENV.fetch("STAGING_HOST", "staging.askingtree.com"),
+  user: 'ramseys',
+  roles: %w{app web db},
+  primary: true,
+  ssh_options: { host_key_alias: "66.228.36.37" }
 
 # Custom SSH Options
 # ==================
