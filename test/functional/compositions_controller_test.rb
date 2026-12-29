@@ -20,6 +20,18 @@ class CompositionsControllerTest < ActionController::TestCase
     assert_redirected_to composition_path(Composition.last)
   end
 
+  test "create saves blank track version notes as null and keeps filled-in ones" do
+    post :create, params: comp_create_params(
+      tracks: {
+        "0" => { Seq: "10", SONGID: "1", Song: "", VersionNotes: "", bonus: "false" },
+        "1" => { Seq: "20", SONGID: "2", Song: "", VersionNotes: "  ", bonus: "false" },
+        "2" => { Seq: "30", SONGID: "3", Song: "", VersionNotes: "acoustic", bonus: "false" }
+      }
+    )
+
+    assert_equal [nil, nil, "acoustic"], Composition.last.tracks.map(&:VersionNotes)
+  end
+
   test "create with no tracks still saves the composition" do
     assert_difference 'Composition.count', 1 do
       assert_no_difference 'Track.count' do

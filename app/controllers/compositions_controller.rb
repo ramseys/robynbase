@@ -159,7 +159,7 @@ class CompositionsController < ApplicationController
         b["Song"] = song.full_name if song
       end
 
-      b[:VersionNotes] = nil if b[:VersionNotes].present? && b[:VersionNotes].strip.empty?
+      b[:VersionNotes] = nil if b[:VersionNotes]&.strip&.empty?
 
     end
 
