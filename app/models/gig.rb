@@ -217,41 +217,15 @@ class Gig < ApplicationRecord
     end
   end
 
+  # A gig has media if it has its own media rows, or if any song in its setlist has a
+  # media link. Blank links are stored as '' as well as NULL; <> '' excludes both.
+  #
+  # EXISTS rather than joins, for the same reason as quick_query_gigs_with_setlists
   def self.quick_query_gigs_with_media(no_media)
+    has_media = "(EXISTS (SELECT 1 FROM gigmedia WHERE gigmedia.GIGID = GIG.GIGID) " \
+                "OR EXISTS (SELECT 1 FROM GSET WHERE GSET.GIGID = GIG.GIGID AND GSET.MediaLink <> ''))"
 
-    # gigs with media
-    if (no_media.nil?)
-
-      sets_with_media = joins("LEFT JOIN GSET on GIG.gigid = GSET.gigid").where("GSET.MediaLink IS NOT NULL").distinct
-      gigs_with_media = joins("RIGHT OUTER JOIN gigmedia on GIG.gigid = gigmedia.gigid")
-
-      sql = Gig.with_connection { |connection| connection.unprepared_statement {
-        "((#{sets_with_media.to_sql}) UNION (#{gigs_with_media.to_sql})) AS GIG"
-      } }
-
-      Gig.from(sql)
-
-    # gigs with no media
-    else
-
-      # gigs that have no direct media
-      no_gig_media = joins("LEFT JOIN gigmedia on GIG.gigid = gigmedia.gigid").where("gigmedia.gigid IS NULL").to_a
-
-      # gigs whose gigsets have no media
-      no_song_media = Gig.find_by_sql(
-        "SELECT *
-        FROM GIG
-        where NOT EXISTS (SELECT 1 FROM GSET WHERE GSET.gigid = GIG.gigid and GSET.MediaLink IS NOT NULL)"
-      )
-
-      # get the intersection of the two, to determine which gig entries have no media
-      no_media_both = no_gig_media & no_song_media
-
-      # convert the array of the intersection of no gig media and no song (gigset) media back into a relation
-      Gig.where(gigid: no_media_both.map(&:GIGID))
-
-    end
-
+    no_media.nil? ? where(has_media) : where("NOT #{has_media}")
   end
 
   # EXISTS rather than a join, so a gig with several attachments comes back once

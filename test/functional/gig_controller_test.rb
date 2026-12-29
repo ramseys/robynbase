@@ -21,6 +21,18 @@ class GigControllerTest < ActionController::TestCase
     assert_redirected_to gig_path(Gig.last)
   end
 
+  test "create saves blank setlist text fields as null and keeps filled-in ones" do
+    post :create, params: gig_create_params(
+      gigsets: {
+        "0" => { Chrono: "10", SONGID: "1", Song: "", Encore: "false", VersionNotes: "", MediaLink: "  " },
+        "1" => { Chrono: "20", SONGID: "2", Song: "", Encore: "false", VersionNotes: "acoustic", MediaLink: "https://example.com/song" }
+      }
+    )
+
+    assert_equal [[nil, nil], ["acoustic", "https://example.com/song"]],
+                 Gig.last.gigsets.map { |gigset| [gigset.VersionNotes, gigset.MediaLink] }
+  end
+
   test "create with no setlist or media still saves the gig" do
     assert_difference 'Gig.count', 1 do
       assert_no_difference ['Gigset.count', 'GigMedium.count'] do

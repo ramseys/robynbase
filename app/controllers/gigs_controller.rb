@@ -260,8 +260,8 @@ class GigsController < ApplicationController
       end
 
       # empty text fields should be null in the database
-      b[:MediaLink] = nil if b[:MediaLink].present? && b[:MediaLink].strip.empty?
-      b[:VersionNotes] = nil if b[:VersionNotes].present? && b[:VersionNotes].strip.empty?
+      b[:MediaLink] = nil if b[:MediaLink]&.strip&.empty?
+      b[:VersionNotes] = nil if b[:VersionNotes]&.strip&.empty?
 
     end
 
