@@ -218,9 +218,7 @@ class Gig < ApplicationRecord
   end
 
   # A gig has media if it has its own media rows, or if any song in its setlist has a
-  # media link. Blank links are stored as '' as well as NULL; <> '' excludes both.
-  #
-  # EXISTS rather than joins, for the same reason as quick_query_gigs_with_setlists
+  # media link. It excludes both blank and empty media links.
   def self.quick_query_gigs_with_media(no_media)
     has_media = "(EXISTS (SELECT 1 FROM gigmedia WHERE gigmedia.GIGID = GIG.GIGID) " \
                 "OR EXISTS (SELECT 1 FROM GSET WHERE GSET.GIGID = GIG.GIGID AND GSET.MediaLink <> ''))"
