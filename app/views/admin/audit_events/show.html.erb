@@ -19,6 +19,8 @@
   </div>
 
   <h3 class="section-header">Field changes</h3>
+  <%# A deleted record has no page of its own to check, so show its values in full. %>
+  <% show_full_values = @activity.headline_event == "destroy" %>
   <% if @activity.parent_changes.any? %>
     <table class="table table-sm table-bordered">
       <thead>
@@ -28,8 +30,8 @@
         <% @activity.parent_changes.each do |field, (old_value, new_value)| %>
           <tr>
             <td><code><%= field %></code></td>
-            <td><%= format_audit_value(old_value) %></td>
-            <td><%= format_audit_value(new_value) %></td>
+            <td><%= format_audit_value(old_value, full: show_full_values) %></td>
+            <td><%= format_audit_value(new_value, full: show_full_values) %></td>
           </tr>
         <% end %>
       </tbody>
