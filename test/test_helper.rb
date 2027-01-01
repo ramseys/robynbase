@@ -85,6 +85,19 @@ module SearchNavAssertions
     assert_redirected_to show_path
   end
 
+  # Asserts a show page names its plain URL as the canonical one, with or without a
+  # search in the URL it was requested under, and that the listing names none.
+  def assert_canonical_link(show_path, id, search_back)
+    [{ id: id }, { id: id, search_back: search_back }].each do |show_params|
+      get :show, params: show_params
+      assert_select "head link[rel=canonical]", count: 1
+      assert_select "head link[rel=canonical][href=?]", "https://askingtree.com#{show_path}"
+    end
+
+    get :index
+    assert_select "link[rel=canonical]", count: 0
+  end
+
   # The rendered show-page header block, delimited by balancing its <div> tags so it
   # doesn't depend on how the ERB happens to be indented
   def rendered_show_header

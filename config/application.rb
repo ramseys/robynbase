@@ -23,6 +23,11 @@ module Robyn2
     # Common ones are `templates`, `generators`, or `middleware`, for example.
     config.autoload_lib(ignore: %w[assets tasks])
 
+    # The address search engines should index the site under (see
+    # ApplicationHelper#canonical_link_tag). Fixed rather than taken from the request so
+    # that staging, or any other host serving the app, still points at production.
+    config.x.canonical_origin = "https://askingtree.com"
+
     # Configuration for the application, engines, and railties goes here.
     #
     # These settings can be overridden in specific environments using the files

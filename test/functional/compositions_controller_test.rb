@@ -204,6 +204,10 @@ class CompositionsControllerTest < ActionController::TestCase
     assert_nil rendered_search_nav
   end
 
+  test "show names its plain URL as canonical, whatever search it was reached from" do
+    assert_canonical_link "/compositions/1", 1, SEARCH_BACK
+  end
+
   test "for_resource rows never carry a search context" do
     get :for_resource, params: { resource_type: "song", resource_id: 1 }
 
