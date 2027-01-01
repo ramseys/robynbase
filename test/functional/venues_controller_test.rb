@@ -40,6 +40,10 @@ class VenuesControllerTest < ActionController::TestCase
     assert_nil rendered_search_nav
   end
 
+  test "show names its plain URL as canonical, whatever search it was reached from" do
+    assert_canonical_link "/venues/1", 1, SEARCH_BACK
+  end
+
   test "a search_back for another controller is ignored" do
     get :show, params: { id: 1, search_back: "/gigs/index?search_type=venue&search_value=roundhouse&sort=date&direction=desc" }
 

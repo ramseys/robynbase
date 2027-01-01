@@ -1,6 +1,9 @@
 module ApplicationHelper
     include Pagy::Frontend
 
+    # Controllers whose show pages are public catalog records
+    CANONICAL_CONTROLLERS = %w[compositions gigs songs venues].freeze
+
     def song_details(song_info)
 
         out = ""
@@ -36,6 +39,17 @@ module ApplicationHelper
     # `for_resource` embedded tables, which are not searches) leaves the path alone.
     def with_search_back(path, search_back)
         search_back.present? ? "#{path}?search_back=#{CGI.escape(search_back)}" : path
+    end
+
+    # Tells search engines which URL is the real one for a category show page. The same
+    # record is reachable under many URLs, one per search it was opened from (see
+    # with_search_back); this names the plain one, without any query string. Renders
+    # nothing on other pages.
+    def canonical_link_tag
+        if action_name == "show" && CANONICAL_CONTROLLERS.include?(controller_path)
+            path = url_for(only_path: true, format: nil)
+            tag.link(rel: "canonical", href: "#{Rails.configuration.x.canonical_origin}#{path}")
+        end
     end
 
     # Carries the search an edit page was reached from through the form submission,
