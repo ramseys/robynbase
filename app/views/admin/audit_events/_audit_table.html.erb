@@ -26,10 +26,7 @@
         <td><small><%= event.actor_label %></small></td>
         <td><small><%= event.summary_text.presence || "—" %></small></td>
         <td>
-          <%# A destroy's detail is just the snapshot of what was deleted — not worth drilling into. %>
-          <% unless event.event == "destroy" %>
-            <%= link_to "Details", admin_audit_event_path(event.transaction_id), class: "btn btn-sm btn-outline-primary" %>
-          <% end %>
+          <%= link_to "Details", admin_audit_event_path(event.transaction_id), class: "btn btn-sm btn-outline-primary" %>
         </td>
       </tr>
     <% end %>

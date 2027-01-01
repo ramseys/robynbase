@@ -33,10 +33,11 @@ module AuditEventsHelper
     content_tag(:span, label.to_s.humanize, class: "badge #{css}")
   end
 
-  # Renders a single old/new value from an object_changes diff for display.
-  def format_audit_value(value)
+  # Renders a single old/new value from an object_changes diff for display. Long
+  # values are shortened unless full is set.
+  def format_audit_value(value, full: false)
     return content_tag(:em, "(empty)", class: "text-muted") if value.nil? || value == ""
-    truncate(value.to_s, length: 120)
+    full ? value.to_s : truncate(value.to_s, length: 120)
   end
 
   # The item column: a link to the primary record's page, or just its name when it

@@ -35,6 +35,36 @@ class Admin::AuditEventsControllerTest < ActionController::TestCase
     assert_response :success
   end
 
+  test "index links a deletion to its details, which show the deleted values" do
+    session[:user_id] = users(:one).id
+    venue = Venue.create!(Name: "ZZ Deleted Venue", City: "ZZ City", Country: "UK")
+    with_versioning { venue.destroy }
+    txid = venue.versions.last.transaction_id
+
+    get :index, params: { item_type: "Venue", event_type: "destroy" }
+    assert_select "a[href=?]", admin_audit_event_path(txid), text: "Details"
+
+    get :show, params: { id: txid }
+    assert_response :success
+    assert_select "td", text: "ZZ Deleted Venue"
+    assert_select "td", text: "ZZ City"
+  end
+
+  test "show gives long values in full for a deletion but shortens them for an update" do
+    session[:user_id] = users(:one).id
+    notes = "ZZ long note " * 20 + "the end"
+    venue = Venue.create!(Name: "ZZ Noted Venue", City: "ZZ City", Country: "UK")
+
+    with_versioning { venue.update!(Notes: notes) }
+    get :show, params: { id: venue.versions.last.transaction_id }
+    assert_select "td", text: /ZZ long note/
+    assert_select "td", text: /the end/, count: 0
+
+    with_versioning { venue.destroy }
+    get :show, params: { id: venue.versions.reload.last.transaction_id }
+    assert_select "td", text: notes
+  end
+
   test "show redirects when the activity does not exist" do
     session[:user_id] = users(:one).id
     get :show, params: { id: 0 }
